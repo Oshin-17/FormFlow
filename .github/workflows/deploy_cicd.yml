@@ -107,3 +107,4 @@ jobs:
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/formflow-frontend:${{ needs.release.outputs.tag_name }}
             ${{ secrets.DOCKERHUB_USERNAME }}/formflow-frontend:${{ steps.meta.outputs.short_sha }}
+#
