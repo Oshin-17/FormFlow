@@ -107,4 +107,48 @@ jobs:
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/formflow-frontend:${{ needs.release.outputs.tag_name }}
             ${{ secrets.DOCKERHUB_USERNAME }}/formflow-frontend:${{ steps.meta.outputs.short_sha }}
-#
+
+  deploy:
+    name: Deploy to Azure VM
+    needs: [release, build-and-push]
+    if: needs.release.outputs.release_created == 'true'
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Deploy to Azure VM
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.AZURE_HOST }}
+          username: ${{ secrets.AZURE_USER }}
+          key: ${{ secrets.AZURE_SSH_KEY }}
+          port: 22
+          command_timeout: 10m
+          script: |
+            set -e
+
+            cd /opt/formflow
+
+            export IMAGE_TAG=${{ needs.release.outputs.tag_name }}
+
+            echo "Deploying FormFlow version: $IMAGE_TAG"
+
+            docker compose \
+              --env-file .env \
+              -f docker-compose.yml \
+              pull
+
+            docker compose \
+              --env-file .env \
+              -f docker-compose.yml \
+              up -d --remove-orphans
+
+            echo "Deployment completed"
+
+            docker compose \
+              --env-file .env \
+              -f docker-compose.yml \
+              ps
