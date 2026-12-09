@@ -1,7 +1,0 @@
-
-{
-  "release-type": "simple",
-  "package-name": "FormFlow",
-  "include-v-in-tag": true,
-  "include-component-in-tag": false
-}
