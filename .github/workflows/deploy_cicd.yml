@@ -6,14 +6,27 @@ on:
     branches:
       - main
 
+  workflow_dispatch:    #for manual triggering of the workflow from the Actions tab in GitHub(specifically for rollback scenarios)
+    inputs:
+      target_version:
+        description: "Semantic version to restore (e.g. v1.0.0)"
+        required: true
+        type: string
+
 permissions:
   contents: write
   issues: write
   pull-requests: write
 
+# Prevent deployment and rollback from running simultaneously.
+concurrency:
+  group: formflow-production
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Semantic Release
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
 
     outputs:
@@ -45,7 +58,7 @@ jobs:
   build-and-push:
     name: Build and Push Docker Images
     needs: release
-    if: needs.release.outputs.release_created == 'true'
+    if: github.event_name == 'push' && needs.release.outputs.release_created == 'true'
 
     runs-on: ubuntu-latest
 
@@ -111,7 +124,7 @@ jobs:
   deploy:
     name: Deploy to Azure VM
     needs: [release, build-and-push]
-    if: needs.release.outputs.release_created == 'true'
+    if: github.event_name == 'push' && needs.release.outputs.release_created == 'true'
 
     runs-on: ubuntu-latest
 
@@ -152,4 +165,139 @@ jobs:
               --env-file .env \
               -f docker-compose.yml \
               ps
-#
+
+
+  rollback:
+    name: Manual Production Rollback
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      # 1. Validate the requested version
+      - name: Validate rollback version
+        env:
+          TARGET_VERSION: ${{ inputs.target_version }}
+        run: |
+          if [[ ! "$TARGET_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid Semantic Version: $TARGET_VERSION"
+            exit 1
+          fi
+
+          echo "Rollback target: $TARGET_VERSION"
+
+      # 2. Connect to Azure and perform rollback
+      - name: Execute rollback on Azure VM
+        uses: appleboy/ssh-action@v1.2.2
+        env:
+          TARGET_VERSION: ${{ inputs.target_version }}
+        with:
+          host: ${{ secrets.AZURE_HOST }}
+          username: ${{ secrets.AZURE_USER }}
+          key: ${{ secrets.AZURE_SSH_KEY }}
+          port: 22
+          envs: TARGET_VERSION
+          command_timeout: 10m
+
+          script: |
+            set -eu
+
+            cd /opt/formflow
+
+            # Normalize the requested version.
+            TARGET_VERSION="${TARGET_VERSION#v}"
+            TARGET_VERSION="v${TARGET_VERSION}"
+
+            export IMAGE_TAG="$TARGET_VERSION"
+
+            echo "=================================="
+            echo "FormFlow Manual Rollback"
+            echo "Target version: $TARGET_VERSION"
+            echo "=================================="
+
+            # Pull the requested release images.
+            echo "Pulling Docker images..."
+
+            docker compose \
+              --env-file .env \
+              -f docker-compose.yml \
+              pull backend frontend
+
+            # Deploy backend first.
+            echo "Deploying backend..."
+
+            docker compose \
+              --env-file .env \
+              -f docker-compose.yml \
+              up -d --no-deps backend
+
+            # Wait for backend health.
+            echo "Checking backend health..."
+
+            HEALTHY=false
+
+            for i in $(seq 1 24); do
+              STATUS=$(docker inspect \
+                --format '{{.State.Health.Status}}' \
+                formflow-backend 2>/dev/null || true)
+
+              if [ "$STATUS" = "healthy" ]; then
+                HEALTHY=true
+                break
+              fi
+
+              if [ "$STATUS" = "unhealthy" ]; then
+                echo "Backend health check failed."
+                docker logs --tail 50 formflow-backend
+                exit 1
+              fi
+
+              sleep 5
+            done
+
+            if [ "$HEALTHY" != "true" ]; then
+              echo "Backend did not become healthy."
+              docker logs --tail 50 formflow-backend
+              exit 1
+            fi
+
+            # Deploy frontend.
+            echo "Deploying frontend..."
+
+            docker compose \
+              --env-file .env \
+              -f docker-compose.yml \
+              up -d --no-deps frontend
+
+            # Verify frontend.
+            echo "Checking frontend availability..."
+
+            FRONTEND_READY=false
+
+            for i in $(seq 1 18); do
+              if curl -fsS --max-time 5 \
+                http://127.0.0.1/ >/dev/null; then
+                FRONTEND_READY=true
+                break
+              fi
+
+              sleep 5
+            done
+
+            if [ "$FRONTEND_READY" != "true" ]; then
+              echo "Frontend health verification failed."
+              docker logs --tail 50 formflow-frontend
+              exit 1
+            fi
+
+            echo "=================================="
+            echo "ROLLBACK SUCCESSFUL"
+            echo "Restored version: $TARGET_VERSION"
+            echo "=================================="
+
+            docker compose \
+              --env-file .env \
+              -f docker-compose.yml \
+              ps
